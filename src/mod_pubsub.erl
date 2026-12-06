@@ -55,12 +55,13 @@
 -define(PEPNODE, <<"pep">>).
 
 %% exports for hooks
--export([presence_probe/3, caps_add/3, caps_update/3,
+-export([caps_add/3, caps_update/3, c2s_presence_in/2,
     in_subscription/2, out_subscription/1,
     on_self_presence/1, on_user_offline/2, remove_user/2,
     disco_local_identity/5, disco_local_features/5,
     disco_local_items/5, disco_sm_identity/5,
     disco_sm_features/5, disco_sm_items/5,
+    disco_info_xdata/5,
     c2s_handle_info/2]).
 
 %% exported iq handlers
@@ -313,8 +314,6 @@ init([ServerHost|_]) ->
 	?MODULE, disco_local_features, 75),
     ejabberd_hooks:add(disco_local_items, ServerHost,
 	?MODULE, disco_local_items, 75),
-    ejabberd_hooks:add(presence_probe_hook, ServerHost,
-	?MODULE, presence_probe, 80),
     ejabberd_hooks:add(roster_in_subscription, ServerHost,
 	?MODULE, in_subscription, 50),
     ejabberd_hooks:add(roster_out_subscription, ServerHost,
@@ -329,12 +328,17 @@ init([ServerHost|_]) ->
 		?MODULE, caps_add, 80),
 	    ejabberd_hooks:add(caps_update, ServerHost,
 		?MODULE, caps_update, 80),
+	    %% Must run before mod_caps:c2s_presence_in/2 (75)
+	    ejabberd_hooks:add(c2s_presence_in, ServerHost,
+		?MODULE, c2s_presence_in, 70),
 	    ejabberd_hooks:add(disco_sm_identity, ServerHost,
 		?MODULE, disco_sm_identity, 75),
 	    ejabberd_hooks:add(disco_sm_features, ServerHost,
 		?MODULE, disco_sm_features, 75),
 	    ejabberd_hooks:add(disco_sm_items, ServerHost,
 		?MODULE, disco_sm_items, 75),
+	    ejabberd_hooks:add(disco_info, ServerHost,
+		?MODULE, disco_info_xdata, 75),
 	    gen_iq_handler:add_iq_handler(ejabberd_sm, ServerHost,
 		?NS_PUBSUB, ?MODULE, iq_sm),
 	    gen_iq_handler:add_iq_handler(ejabberd_sm, ServerHost,
@@ -551,6 +555,23 @@ disco_items(Host, Node, From) ->
 	_ -> []
     end.
 
+-spec disco_info_xdata([xdata()], jid(), jid(), binary(), binary()) -> [xdata()].
+disco_info_xdata(Acc,
+                 #jid{luser = Username, lserver = Server} = From,
+                 #jid{luser = Username, lserver = Server},
+                 Node,
+                 _Lang) ->
+    HostPEP = {Username, Server, <<>>},
+    Res = case node_disco_info(HostPEP, Node, From, false, false) of
+               {result, #disco_info{xdata = XDataList}} ->
+                   XDataList;
+               _ ->
+                   []
+           end,
+    Res ++ Acc;
+disco_info_xdata(Acc, _From, _To, _Node, _Lang) ->
+    Acc.
+
 %% -------
 %% presence and session hooks handling functions
 %%
@@ -572,20 +593,93 @@ caps_add(#jid{lserver = S1} = From, #jid{lserver = S2} = To, Features)
     %% packet with CAPS).
     send_last_pep(To, From, Features);
 caps_add(_From, _To, _Features) ->
+    %% Local contacts are handled in c2s_presence_in/2
     ok.
 
 -spec caps_update(jid(), jid(), [binary()]) -> ok.
-caps_update(From, To, Features) ->
-    send_last_pep(To, From, Features).
+caps_update(#jid{luser = U, lserver = S} = From,
+	    #jid{luser = U, lserver = S} = To, Features) ->
+    %% My own resources
+    send_last_pep(To, From, Features);
+caps_update(#jid{lserver = S1} = From, #jid{lserver = S2} = To, Features)
+  when S1 =/= S2 ->
+    send_last_pep(To, From, Features);
+caps_update(_From, _To, _Features) ->
+    %% Local contacts are handled in c2s_presence_in/2
+    ok.
 
--spec presence_probe(jid(), jid(), pid()) -> ok.
-presence_probe(#jid{luser = U, lserver = S}, #jid{luser = U, lserver = S}, _Pid) ->
-    %% ignore presence_probe from my other resources
-    ok;
-presence_probe(#jid{lserver = S} = From, #jid{lserver = S} = To, _Pid) ->
-    send_last_pep(To, From, unknown);
-presence_probe(_From, _To, _Pid) ->
-    %% ignore presence_probe from remote contacts, those are handled via caps_add
+%% Send our last items to a local contact when we receive its presence
+%% with new or changed CAPS. This runs just before mod_caps stores the
+%% contact's CAPS in our session state; the items are routed through
+%% our session (see send_stanza/4), so they are filtered against the
+%% contact's +notify features after the CAPS are stored.
+%%
+%% We can't do it from presence_probe_hook: on initial presence, the
+%% contact's probe is routed before its presence, so its CAPS are often
+%% still unknown when the probe is processed, and the items are dropped.
+%%
+%% A presence with a delay is a reply to our own probe: we just went
+%% online and the contact was already online. The contact usually got
+%% our last items before, except if it went online while we were
+%% offline. We send them in that case only if ignore_pep_from_offline
+%% is false, to avoid sending them again to all our online contacts
+%% each time we go online.
+-spec c2s_presence_in(ejabberd_c2s:state(), presence()) -> ejabberd_c2s:state().
+c2s_presence_in(#{lserver := LServer} = C2SState,
+		#presence{type = available,
+			  from = #jid{luser = U1, lserver = LServer} = From,
+			  to = #jid{luser = U2} = To} = Pres)
+  when U1 /= U2 ->
+    case mod_caps:read_caps(Pres) of
+	nothing ->
+	    ok;
+	Caps ->
+	    case mod_caps:get_user_caps(From, C2SState) of
+		{ok, Caps} ->
+		    ok;
+		Old ->
+		    IsProbeReply = Old == error andalso
+			xmpp:has_subtag(Pres, #delay{}),
+		    case IsProbeReply andalso
+			config(LServer, ignore_pep_from_offline, true) of
+			true ->
+			    ok;
+			false ->
+			    maybe_send_last_pep(C2SState, To, From, Caps)
+		    end
+	    end
+    end,
+    C2SState;
+c2s_presence_in(C2SState, _Pres) ->
+    C2SState.
+
+-spec maybe_send_last_pep(ejabberd_c2s:state(), jid(), jid(), caps()) -> ok.
+maybe_send_last_pep(#{pres_last := LastPres} = C2SState,
+		    #jid{luser = LUser, lserver = LServer} = To, From, Caps) ->
+    %% Same condition as mod_caps to store the contact's CAPS
+    {Subscription, _, _} = ejabberd_hooks:run_fold(
+			     roster_get_jid_info, LServer,
+			     {none, none, []},
+			     [LUser, LServer, From]),
+    %% Same privacy check as for a reply to the contact's presence
+    %% probe: we must be allowed to send our presence to the contact
+    %% (this also covers XEP-0191 blocking)
+    Pkt = xmpp:set_from_to(LastPres, maps:get(jid, C2SState), From),
+    case Subscription of
+	S when S == both; S == from ->
+	    case ejabberd_hooks:run_fold(privacy_check_packet, LServer, allow,
+					 [C2SState, Pkt, out]) of
+		allow ->
+		    send_last_pep(To, From,
+				  mod_caps:get_features(LServer, Caps));
+		deny ->
+		    ok
+	    end;
+	_ ->
+	    ok
+    end;
+maybe_send_last_pep(_C2SState, _To, _From, _Caps) ->
+    %% We are not available: our presence is not sent to the contact
     ok.
 
 -spec on_self_presence({presence(), ejabberd_c2s:state()})
@@ -769,12 +863,16 @@ terminate(_Reason,
 		?MODULE, caps_add, 80),
 	    ejabberd_hooks:delete(caps_update, ServerHost,
 		?MODULE, caps_update, 80),
+	    ejabberd_hooks:delete(c2s_presence_in, ServerHost,
+		?MODULE, c2s_presence_in, 70),
 	    ejabberd_hooks:delete(disco_sm_identity, ServerHost,
 		?MODULE, disco_sm_identity, 75),
 	    ejabberd_hooks:delete(disco_sm_features, ServerHost,
 		?MODULE, disco_sm_features, 75),
 	    ejabberd_hooks:delete(disco_sm_items, ServerHost,
 		?MODULE, disco_sm_items, 75),
+	    ejabberd_hooks:delete(disco_info, ServerHost,
+		?MODULE, disco_info_xdata, 75),
 	    gen_iq_handler:remove_iq_handler(ejabberd_sm,
 		ServerHost, ?NS_PUBSUB),
 	    gen_iq_handler:remove_iq_handler(ejabberd_sm,
@@ -792,8 +890,6 @@ terminate(_Reason,
 	?MODULE, disco_local_features, 75),
     ejabberd_hooks:delete(disco_local_items, ServerHost,
 	?MODULE, disco_local_items, 75),
-    ejabberd_hooks:delete(presence_probe_hook, ServerHost,
-	?MODULE, presence_probe, 80),
     ejabberd_hooks:delete(roster_in_subscription, ServerHost,
 	?MODULE, in_subscription, 50),
     ejabberd_hooks:delete(roster_out_subscription, ServerHost,
@@ -947,7 +1043,7 @@ command_disco_info(_Host, ?NS_PUBSUB_GET_PENDING, _From) ->
 node_disco_info(Host, Node, From) ->
     node_disco_info(Host, Node, From, true, true).
 
--spec node_disco_info(binary(), binary(), jid(), boolean(), boolean()) ->
+-spec node_disco_info(host(), binary(), jid(), boolean(), boolean()) ->
 			     {result, disco_info()} | {error, stanza_error()}.
 node_disco_info(Host, Node, _From, _Identity, _Features) ->
     Action =
@@ -4701,9 +4797,20 @@ mod_doc() ->
 	      desc =>
 		  ?T("To specify whether or not we should get last "
 		     "published PEP items from users in our roster which "
-		     "are offline when we connect. Value is 'true' or "
-		     "'false'. If not defined, pubsub assumes true so we "
-		     "only get last items of online contacts.")}},
+		     "are offline when we connect. If 'true' (the default), "
+		     "we get the last items of the contacts that are "
+		     "online when we connect, and after that only the "
+		     "items they publish. If 'false', we also get the last "
+		     "items of a contact that was offline when we connected, "
+		     "as soon as it connects. This is useful for clients "
+		     "that rely only on PEP notifications, without querying "
+		     "the nodes, like Conversations for OMEMO keys. The cost "
+		     "is that each user sends its last items again to all "
+		     "its online contacts each time it connects, which "
+		     "increases the traffic for big rosters. This option "
+		     "only applies to contacts on the same virtual host: "
+		     "last items are always sent to contacts on other "
+		     "servers when we connect.")}},
 	   {last_item_cache,
 	    #{value => "false | true",
 	      desc =>

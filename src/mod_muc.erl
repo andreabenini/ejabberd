@@ -597,7 +597,7 @@ unregister_routes(_, _) ->
     ok.
 
 %% Function copied from mod_muc_room.erl
--spec extract_password(presence() | iq()) -> binary() | false.
+-spec extract_password(stanza()) -> binary() | false.
 extract_password(#presence{} = Pres) ->
     case xmpp:get_subtag(Pres, #muc{}) of
         #muc{password = Password} when is_binary(Password) ->
@@ -611,7 +611,9 @@ extract_password(#iq{} = IQ) ->
             Password;
         _ ->
             false
-    end.
+    end;
+extract_password(#message{}) ->
+    false.
 
 -spec unhibernate_room(binary(), binary(), binary()) -> {ok, pid()} | {error, notfound | db_failure | term()}.
 unhibernate_room(ServerHost, Host, Room) ->
@@ -643,7 +645,7 @@ route_to_room(Packet, ServerHost) ->
     RMod = gen_mod:ram_db_mod(ServerHost, ?MODULE),
     case RMod:find_online_room(ServerHost, Room, Host) of
 	error ->
-	    case should_start_room(Packet) of
+	    case should_start_room(Packet, ServerHost) of
 		false ->
 		    Lang = xmpp:get_lang(Packet),
 		    ErrText = ?T("Conference room does not exist"),
@@ -845,6 +847,12 @@ should_start_room(#message{type = T, to = #jid{lresource = Res}})
     load;
 should_start_room(_) ->
     false.
+
+-spec should_start_room(stanza(), binary()) -> start | load | false.
+should_start_room(Packet, ServerHost) ->
+    Default = should_start_room(Packet),
+    ejabberd_hooks:run_fold(muc_should_start_room, ServerHost, Default,
+                            [ServerHost, Packet]).
 
 -spec check_create_room(binary(), binary(), binary(), jid()) -> boolean().
 check_create_room(ServerHost, Host, Room, From) ->
@@ -1479,6 +1487,8 @@ mod_opt_type(queue_type) ->
     econf:queue_type();
 mod_opt_type(hibernation_timeout) ->
     econf:timeout(second, infinity);
+mod_opt_type(captcha_grace_period) ->
+    econf:timeout(second, infinity);
 mod_opt_type(vcard) ->
     econf:vcard_temp().
 
@@ -1520,6 +1530,7 @@ mod_options(Host) ->
      {user_presence_shaper, none},
      {preload_rooms, true},
      {hibernation_timeout, infinity},
+     {captcha_grace_period, timer:hours(1)},
      {vcard, undefined},
      {cleanup_affiliations_on_start, false},
      {default_room_options,
@@ -1661,6 +1672,16 @@ mod_doc() ->
               desc =>
                   ?T("Timeout before hibernating the room process, expressed "
 		     "in seconds. The default value is 'infinity'.")}},
+           {captcha_grace_period,
+            #{value => "infinity | Seconds",
+              desc =>
+                  ?T("In a 'captcha_protected' room, how long after a user "
+		     "solves the CAPTCHA the room will let that user (by bare "
+		     "JID) join or subscribe again without being challenged "
+		     "anew, expressed in seconds. This keeps a user who just "
+		     "proved they are human from being re-challenged on every "
+		     "reconnect. Set it to 'infinity' to never re-challenge a "
+		     "user who passed. The default value is '3600' (one hour).")}},
            {history_size,
             #{value => ?T("Size"),
               desc =>

@@ -6,7 +6,7 @@ defmodule Ejabberd.MixProject do
      source_url: "https://github.com/processone/ejabberd",
      version: version(),
      description: description(),
-     elixir: "~> 1.14",
+     elixir: "~> 1.15",
      elixirc_paths: ["lib"],
      compile_path: ".",
      compilers: [:asn1, :yecc] ++ Mix.compilers(),
@@ -89,6 +89,7 @@ defmodule Ejabberd.MixProject do
              if_version_below(~c"26", [{:d, :OTP_BELOW_26}]) ++
              if_version_below(~c"27", [{:d, :OTP_BELOW_27}]) ++
              if_version_below(~c"27", [{:feature, :maybe_expr, :enable}]) ++
+             if_version_above(~c"28", [:nowarn_deprecated_catch]) ++
              if_version_below(~c"28", [{:d, :OTP_BELOW_28}])
     defines = for {:d, value} <- result, do: {:d, value}
     result ++ [{:d, :ALL_DEFS, defines}]
@@ -115,15 +116,15 @@ defmodule Ejabberd.MixProject do
      {:fast_tls, "~> 1.1.24"},
      {:fast_xml, "~> 1.1.61"},
      {:fast_yaml, "~> 1.0"},
-     {:idna, "~> 7.1"},
+     {:idna, "~> 8.0"},
      {:mqtree, "~> 1.0"},
-     {:p1_acme, ">= 1.0.28"},
+     {:p1_acme, git: "https://github.com/processone/p1_acme", ref: "ae828be1ee2e43d148c50e1887c05b99d7bd3afa"},
      {:p1_oauth2, "~> 0.6"},
      {:p1_utils, "~> 1.0"},
      {:pkix, "~> 1.0"},
      {:stringprep, ">= 1.0.26"},
      {:uuid, ">= 2.0.7", hex: :uuid_erl},
-     {:xmpp, git: "https://github.com/processone/xmpp", ref: "9cad9a6c6abd3cdad75d0431f0ecccce73ddd7c0"},
+     {:xmpp, git: "https://github.com/processone/xmpp", ref: "1f05bf01caa9b3ed4e5dcf2f278f3044c928115d"},
      {:yconf, ">= 1.0.22"}]
     ++ cond_deps()
   end
@@ -150,7 +151,7 @@ defmodule Ejabberd.MixProject do
                          {config(:zlib), {:ezlib, "~> 1.0"}},
                          {if_version_below(~c"27", true), {:jiffy, "~> 1.1.5"}},
                          {if_version_below(~c"26", true), {:jose, "1.11.10", override: true}},
-                         {if_version_above(~c"25", true), {:jose, "~> 1.11.12"}},
+                         {if_version_above(~c"25", true), {:jose, "~> 1.11.13"}},
                          {config(:lua), {:luerl, "~> 1.2.0"}},
                          {config(:mysql), {:p1_mysql, ">= 1.0.28"}},
                          {config(:pgsql), {:p1_pgsql, ">= 1.1.38"}},

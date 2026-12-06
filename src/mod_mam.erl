@@ -54,7 +54,10 @@
 	 webadmin_page_hostuser/4,
 	 get_mam_messages/2, webadmin_user/4,
 	 delete_old_messages_batch/5, delete_old_messages_status/1, delete_old_messages_abort/1,
-	 remove_message_from_archive/3, strip_my_stanza_id/2]).
+	 remove_message_from_archive/3, strip_my_stanza_id/2,
+	 remove_mam_for_room/2, remove_mam_for_room_with_time_range/4,
+	 remove_mam_for_user_in_room/4,
+	 remove_mam_for_user_in_room_with_time_range/6]).
 
 -import(ejabberd_web_admin, [make_command/4, make_command/2]).
 
@@ -98,6 +101,9 @@
 -callback use_cache(binary()) -> boolean().
 -callback cache_nodes(binary()) -> [node()].
 -callback remove_from_archive(binary(), binary(), jid() | none) -> ok | {error, any()}.
+-callback remove_from_room_archive(binary(), binary(), binary(), jid() | none,
+				   {integer(), integer()} | none) ->
+    {ok, non_neg_integer()} | {error, any()}.
 -callback is_empty_for_user(binary(), binary()) -> boolean().
 -callback is_empty_for_room(binary(), binary(), binary()) -> boolean().
 -callback select_with_mucsub(binary(), jid(), jid(), mam_query:result(),
@@ -114,11 +120,12 @@
 				    all | chat | groupchat,
 				    pos_integer(), any()) ->
     {ok, any(), non_neg_integer()} | {error, term()}.
--callback get_metadata(LUser :: binary(), LServer :: binary()) -> {Start :: {binary(), erlang:timestamp()},
-                                                                   End :: {binary(), erlang:timestamp()}}.
+-callback get_metadata(LUser :: binary(), LServer :: binary()) ->
+	{ok, {Start :: {binary(), erlang:timestamp()}, End :: {binary(), erlang:timestamp()}}} | {error, term()}.
 
 -optional_callbacks([use_cache/1, cache_nodes/1, select_with_mucsub/6, select/6, select/7,
-    delete_old_messages_batch/5, delete_old_messages_batch/4]).
+    delete_old_messages_batch/5, delete_old_messages_batch/4,
+    remove_from_room_archive/5]).
 
 %%%===================================================================
 %%% API
@@ -379,6 +386,74 @@ remove_mam_for_user_with_peer(User, Server, Peer) ->
 	    end
     catch _:_ ->
 	{error, <<"Invalid peer JID">>}
+    end.
+
+-spec remove_mam_for_room(binary(), binary()) ->
+    {ok, binary()} | {error, binary()}.
+remove_mam_for_room(Room, Service) ->
+    remove_room_messages(Room, Service, none, none).
+
+-spec remove_mam_for_room_with_time_range(binary(), binary(), integer(), integer()) ->
+    {ok, binary()} | {error, binary()}.
+remove_mam_for_room_with_time_range(Room, Service, From, To) ->
+    remove_room_messages(Room, Service, none, {From, To}).
+
+-spec remove_mam_for_user_in_room(binary(), binary(), binary(), binary()) ->
+    {ok, binary()} | {error, binary()}.
+remove_mam_for_user_in_room(Room, Service, Username, Host) ->
+    remove_room_messages(Room, Service, jid:make(Username, Host), none).
+
+-spec remove_mam_for_user_in_room_with_time_range(binary(), binary(), binary(),
+						  binary(), integer(), integer()) ->
+    {ok, binary()} | {error, binary()}.
+remove_mam_for_user_in_room_with_time_range(Room, Service, Username, Host, From, To) ->
+    remove_room_messages(Room, Service, jid:make(Username, Host), {From, To}).
+
+%% Remove messages from a room archive, optionally only those sent by
+%% User (a JID) and/or sent between From and To (seconds since epoch,
+%% both inclusive)
+-spec remove_room_messages(binary(), binary(), jid() | none,
+			   {integer(), integer()} | none) ->
+    {ok, binary()} | {error, binary()}.
+remove_room_messages(Room, Service, User, TimeRange) ->
+    try
+	LName = case jid:nodeprep(Room) of
+		    error -> throw(<<"Invalid room name">>);
+		    LName0 -> LName0
+		end,
+	LService = case jid:nameprep(Service) of
+		       error -> throw(<<"Invalid MUC service">>);
+		       LService0 -> LService0
+		   end,
+	ServerHost = try ejabberd_router:host_of_route(LService)
+		     catch error:{unregistered_route, _} ->
+			     throw(<<"Unknown MUC service">>)
+		     end,
+	Peer = case User of
+		   none -> none;
+		   UserJid when is_record(UserJid, jid) -> UserJid
+	       end,
+	Range = case TimeRange of
+		    none -> none;
+		    {From, To} when From =< To ->
+			{From * 1000000, To * 1000000 + 999999};
+		    _ -> throw(<<"Invalid time range">>)
+		end,
+	case gen_mod:is_loaded(ServerHost, ?MODULE) of
+	    false -> throw(<<"MAM module not enabled">>);
+	    true -> ok
+	end,
+	Mod = gen_mod:db_mod(ServerHost, ?MODULE),
+	case Mod:remove_from_room_archive(ServerHost, LName, LService, Peer, Range) of
+	    {ok, Count} ->
+		{ok, str:format("Removed ~B messages from MAM archive", [Count])};
+	    {error, Bin} when is_binary(Bin) ->
+		{error, Bin};
+	    {error, _} ->
+		{error, <<"Db returned error">>}
+	end
+    catch throw:Reason when is_binary(Reason) ->
+	    {error, Reason}
     end.
 
 -spec remove_message_from_archive(
@@ -869,9 +944,12 @@ process_iq(#iq{type = get, lang = _Lang,
                to = #jid{luser = LUser, lserver = LServer},
 	       sub_els = [#mam_metadata{}]} = IQ) ->
     Mod = gen_mod:db_mod(LServer, ?MODULE),
-    {{StartID, StartTS}, {EndID, EndTS}} = Mod:get_metadata(LUser, LServer),
-    Res = #mam_metadata{start = #mam_metadata_start{id = StartID, timestamp = StartTS},
-                        'end' = #mam_metadata_end{id = EndID, timestamp = EndTS}},
+    Res = case Mod:get_metadata(LUser, LServer) of
+	    {ok, {{StartID, StartTS}, {EndID, EndTS}}} ->
+	    	#mam_metadata{start = #mam_metadata_start{id = StartID, timestamp = StartTS},
+	    		          'end' = #mam_metadata_end{id = EndID, timestamp = EndTS}};
+	    _ -> #mam_metadata{}
+	end,
     xmpp:make_iq_result(IQ, Res);
 % Preference setting (both v0.2 & v0.3)
 process_iq(#iq{type = set, lang = Lang,
@@ -1763,7 +1841,55 @@ get_commands_spec() ->
 			args_example = [<<"bob">>, <<"example.com">>, <<"anne@example.com">>],
 			result = {res, restuple},
 			result_desc = "Result tuple",
-			result_example = {ok, <<"MAM archive removed">>}}
+			result_example = {ok, <<"MAM archive removed">>}},
+     #ejabberd_commands{name = remove_mam_for_room, tags = [mam, muc_room],
+			desc = "Remove all messages from a MUC room MAM archive",
+			note = "added in 26.12",
+			module = ?MODULE, function = remove_mam_for_room,
+			args = [{room, binary}, {service, binary}],
+			args_desc = ["Room name", "MUC service"],
+			args_example = [<<"room1">>, <<"conference.example.com">>],
+			result = {res, restuple},
+			result_desc = "Result tuple",
+			result_example = {ok, <<"Removed 42 messages from MAM archive">>}},
+     #ejabberd_commands{name = remove_mam_for_room_with_time_range, tags = [mam, muc_room],
+			desc = "Remove messages sent in a time range from a MUC room MAM archive",
+			longdesc = "Timestamps are the number of seconds since `1970-01-01 00:00:00 UTC`, both inclusive. For example value see `date +%s`",
+			note = "added in 26.12",
+			module = ?MODULE, function = remove_mam_for_room_with_time_range,
+			args = [{room, binary}, {service, binary}, {from, integer}, {to, integer}],
+			args_desc = ["Room name", "MUC service",
+				     "Start of the time range, in seconds since epoch",
+				     "End of the time range, in seconds since epoch"],
+			args_example = [<<"room1">>, <<"conference.example.com">>, 1767225600, 1769903999],
+			result = {res, restuple},
+			result_desc = "Result tuple",
+			result_example = {ok, <<"Removed 42 messages from MAM archive">>}},
+     #ejabberd_commands{name = remove_mam_for_user_in_room, tags = [mam, muc_room],
+			desc = "Remove messages sent by a user from a MUC room MAM archive",
+			note = "added in 26.12",
+			module = ?MODULE, function = remove_mam_for_user_in_room,
+			args = [{room, binary}, {service, binary}, {user, binary}, {host, binary}],
+			args_desc = ["Room name", "MUC service", "Username", "User host"],
+			args_example = [<<"room1">>, <<"conference.example.com">>, <<"anne">>, <<"example.com">>],
+			result = {res, restuple},
+			result_desc = "Result tuple",
+			result_example = {ok, <<"Removed 42 messages from MAM archive">>}},
+     #ejabberd_commands{name = remove_mam_for_user_in_room_with_time_range, tags = [mam, muc_room],
+			desc = "Remove messages sent by a user in a time range from a MUC room MAM archive",
+			longdesc = "Timestamps are the number of seconds since `1970-01-01 00:00:00 UTC`, both inclusive. For example value see `date +%s`",
+			note = "added in 26.12",
+			module = ?MODULE, function = remove_mam_for_user_in_room_with_time_range,
+			args = [{room, binary}, {service, binary}, {user, binary},
+                                {host, binary}, {from, integer}, {to, integer}],
+			args_desc = ["Room name", "MUC service", "Username", "Host",
+				     "Start of the time range, in seconds since epoch",
+				     "End of the time range, in seconds since epoch"],
+			args_example = [<<"room1">>, <<"conference.example.com">>, <<"anne">>, <<"example.com">>,
+					1767225600, 1769903999],
+			result = {res, restuple},
+			result_desc = "Result tuple",
+			result_example = {ok, <<"Removed 42 messages from MAM archive">>}}
 	].
 
 

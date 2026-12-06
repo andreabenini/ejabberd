@@ -339,6 +339,10 @@ init_per_testcase(TestCase, OrigConfig) ->
 	"auth_sasl2" ->
 	    Jid = jid:encode(jid:make(User, Server)),
 	    connect_sasl2(starttls(connect_sasl2(Config, Jid)), Jid);
+	"auth_sasl2_anonymous" ->
+	    Config;
+	"auth_sasl2_no_user" ->
+	    Config;
 	"auth_external" ++ _ ->
 	    connect(Config);
 	"unauthenticated_" ++ _ ->
@@ -351,6 +355,11 @@ init_per_testcase(TestCase, OrigConfig) ->
 	    auth(connect(Config));
         "test_open_session" ->
             bind(auth(connect(Config)));
+	"acl_anonymous_user_bind" ->
+	    auth(connect(Config));
+	"acl_registered_user_bind" ->
+	    ejabberd_auth:try_register(User, Server, ?config(password, Config)),
+	    auth(connect(Config));
 	"replaced" ++ _ ->
 	    auth(connect(Config));
 	"sqlschemaupdater_" ++ _ ->
@@ -403,9 +412,13 @@ no_db_tests() ->
        unauthenticated_presence,
        test_starttls,
        test_auth,
+       auth_sasl2_anonymous,
        test_zlib,
        test_bind,
        test_open_session,
+       acl_anonymous_user,
+       acl_anonymous_user_bind,
+       anonymous_set_password,
        codec_failure,
        unsupported_query,
        bad_nonza,
@@ -414,13 +427,15 @@ no_db_tests() ->
        version,
        time,
        stats,
-       disco]},
+       disco,
+       anonymous_user_removed]},
      {presence_and_s2s, [sequence],
       [test_auth_fail,
        presence,
        s2s_dialback,
        s2s_optional,
        s2s_required]},
+     acl_registered_user_bind,
      auth_external,
      auth_external_no_jid,
      auth_external_no_user,
@@ -452,6 +467,7 @@ db_tests(DB) when DB == mnesia; DB == redis ->
        auth_plain,
        auth_plain_wrong_authzid,
        auth_sasl2,
+       auth_sasl2_no_user,
        auth_md5,
        auth_md5_wrong_authzid,
        presence_broadcast,
@@ -474,6 +490,7 @@ db_tests(DB) when DB == mnesia; DB == redis ->
        dbserializer_tests:single_cases(),
        test_pass_change,
        test_unregister]},
+     antispam_tests:couple_cases(),
      antispam_report_tests:couple_cases(),
      muc_tests:master_slave_cases(),
      privacy_tests:master_slave_cases(),
@@ -497,6 +514,7 @@ db_tests(DB) ->
        auth_plain,
        auth_plain_wrong_authzid,
        auth_sasl2,
+       auth_sasl2_no_user,
        auth_md5,
        auth_md5_wrong_authzid,
        presence_broadcast,
@@ -556,6 +574,9 @@ component_tests() ->
        test_missing_to,
        test_invalid_from,
        test_component_send,
+       test_component_privilege,
+       test_component_privilege_vhosts,
+       test_component_privilege_result,
        bad_nonza,
        codec_failure]}].
 
@@ -831,6 +852,82 @@ test_component_send(Config) ->
 			      sub_els = [#ping{}]}),
     disconnect(Config).
 
+test_component_privilege(Config) ->
+    Server = ?COMMON_VHOST,
+    Host = jid:make(Server),
+    Upload = jid:make(?UPLOAD_VHOST),
+    User = jid:make(<<"test_privilege">>, Server),
+    From = server_jid(Config),
+    %% Without privileges, plain IQs go to the host and to a service
+    %% that is not a host, as if mod_privilege were not loaded (#4472)
+    #iq{type = result, from = Upload} =
+	send_recv(Config, #iq{type = get, to = Upload, from = From,
+			      sub_els = [#disco_info{}]}),
+    gen_mod:update_module(Server, mod_privilege,
+			  #{iq => [{?NS_PING, [{both, all}]}]}),
+    ejabberd_hooks:run(component_connected, [From#jid.lserver]),
+    ?recv1(#message{from = Host, sub_els = [#privilege{}]}),
+    %% With privileges, plain IQs still go anywhere
+    #iq{type = result, from = Host} =
+	send_recv(Config, #iq{type = get, to = Host, from = From,
+			      sub_els = [#ping{}]}),
+    #iq{type = result, from = Upload} =
+	send_recv(Config, #iq{type = get, to = Upload, from = From,
+			      sub_els = [#disco_info{}]}),
+    %% A privileged IQ in a granted namespace is forwarded
+    #iq{type = result, from = User,
+	sub_els = [#privilege{forwarded = #forwarded{sub_els = [_]}}]} =
+	send_recv(Config, #iq{type = get, to = User, from = From,
+			      sub_els = [#privileged_iq{
+					    iq = #iq{type = get, to = User, from = User,
+						     sub_els = [#ping{}]}}]}),
+    %% A privileged IQ in a namespace not granted is dropped
+    send(Config, #iq{type = get, to = User, from = From,
+		     sub_els = [#privileged_iq{
+				   iq = #iq{type = get, to = User, from = User,
+					    sub_els = [#disco_info{}]}}]}),
+    ID = send(Config, #iq{type = get, to = Host, from = From,
+			  sub_els = [#ping{}]}),
+    ?recv1(#iq{type = result, id = ID, from = Host}),
+    gen_mod:update_module(Server, mod_privilege, #{iq => []}),
+    disconnect(Config).
+
+test_component_privilege_vhosts(Config) ->
+    %% mod_privilege is loaded on a vhost that comes after vhosts
+    %% that do not load it: the component still gets its privileges there
+    Server = ?MNESIA_VHOST,
+    From = server_jid(Config),
+    Modules = ejabberd_option:modules(Server),
+    Opts = #{roster => [{both, none}, {get, none}, {set, none}],
+	     iq => [{?NS_PING, [{both, all}]}],
+	     presence => [{managed_entity, none}, {roster, none}],
+	     message => [{outgoing, none}]},
+    %% The suite's configuration may load mod_privilege everywhere:
+    %% start it here with this vhost's own options
+    Loaded = gen_mod:is_loaded(Server, mod_privilege),
+    Loaded andalso gen_mod:stop_module(Server, mod_privilege),
+    ejabberd_config:set_option({modules, Server},
+			       [{mod_privilege, Opts, 0} | Modules]),
+    {ok, _} = gen_mod:start_module(Server, mod_privilege),
+    ejabberd_hooks:run(component_connected, [From#jid.lserver]),
+    ?recv1(#message{from = #jid{lserver = Server}, sub_els = [#privilege{}]}),
+    gen_mod:stop_module(Server, mod_privilege),
+    ejabberd_config:set_option({modules, Server}, Modules),
+    Loaded andalso gen_mod:start_module(Server, mod_privilege),
+    disconnect(Config).
+
+test_component_privilege_result(Config) ->
+    %% A component's answer to an IQ from the server, a result without a
+    %% payload (a push service's to mod_push), is routed as it is: it is
+    %% not a privileged IQ, which only a get or a set can be
+    From = server_jid(Config),
+    To = jid:make(?COMMON_VHOST),
+    IQ = #iq{type = result, id = p1_rand:get_string(), from = From, to = To},
+    {IQ, state} = mod_privilege:component_send_packet({IQ, state}),
+    Err = IQ#iq{type = error, sub_els = [xmpp:err_service_unavailable()]},
+    {Err, state} = mod_privilege:component_send_packet({Err, state}),
+    disconnect(Config).
+
 s2s_dialback(Config) ->
     Server = ?config(server, Config),
     ejabberd_s2s:stop_s2s_connections(),
@@ -937,6 +1034,168 @@ auth_sasl2(Config) ->
 	    {skipped, 'DIGEST-MD5_not_available'}
     end.
 
+%% A stream that names no user is offered SASL2 with the mechanisms of
+%% SASL, ANONYMOUS among them, and no FAST. An anonymous session binds
+%% inline and gets no FAST token though it asks for one; a password
+%% logs in an account there as it does in SASL.
+auth_sasl2_anonymous(Config0) ->
+    {Config, Fs} = sasl2_no_user_features(Config0),
+    Mechs = sasl2_no_user_mechs(Fs),
+    true = lists:member(<<"ANONYMOUS">>, Mechs),
+    true = lists:member(<<"PLAIN">>, Mechs),
+    UA = #sasl2_user_agent{id = <<"6C1B7D1B-3D2B-4C24-9D0C-6B2C5B9C1A11">>,
+			   software = <<"TestRunner">>, device = <<"tester">>},
+    send(Config, #sasl2_authenticate{mechanism = <<"PLAIN">>,
+				     initial_response = <<0, "user", 0, "pass">>,
+				     user_agent = UA}),
+    #sasl2_failure{} = recv(Config),
+    send(Config, #sasl2_authenticate{mechanism = <<"ANONYMOUS">>,
+				     initial_response = <<>>,
+				     sub_els = [#bind2_bind{tag = <<"TestRunner">>},
+						#fast_request_token{mech = <<"HT-SHA-256-NONE">>}],
+				     user_agent = UA}),
+    Server = ?config(server, Config),
+    #sasl2_success{jid = #jid{luser = User, lserver = Server, lresource = Res}} = Pkt =
+	recv(Config),
+    true = User /= <<>> andalso Res /= <<>>,
+    #bind2_bound{} = xmpp:get_subtag(Pkt, #bind2_bound{}),
+    false = xmpp:get_subtag(Pkt, #fast_token{}),
+    #stream_features{} = recv(Config),
+    true = ejabberd_sm:get_user_resources(User, Server) /= [],
+    #iq{type = result} =
+	send_recv(Config, #iq{type = get, sub_els = [#ping{}],
+			      to = server_jid(Config)}),
+    disconnect(Config),
+    sasl2_no_user_logins(Config0, Mechs).
+
+%% A stream that names no user is offered SASL2 with the mechanisms of
+%% SASL and no FAST, and each password mechanism logs the account in,
+%% the user coming from the mechanism; a wrong password is refused.
+auth_sasl2_no_user(Config0) ->
+    {Config, Fs} = sasl2_no_user_features(Config0),
+    Mechs = sasl2_no_user_mechs(Fs),
+    false = lists:member(<<"ANONYMOUS">>, Mechs),
+    disconnect(Config),
+    sasl2_no_user_logins(Config0, Mechs).
+
+sasl2_no_user_features(Config0) ->
+    Config1 = starttls(connect(set_opt(stream_from, <<"">>, Config0))),
+    Config = init_stream(Config1),
+    receive #stream_features{sub_els = Fs} -> {Config, Fs} end.
+
+sasl2_no_user_mechs(Fs) ->
+    #sasl_mechanisms{list = Sasl} = lists:keyfind(sasl_mechanisms, 1, Fs),
+    #sasl2_authenticaton{mechanisms = Mechs, inline = Inline} =
+	lists:keyfind(sasl2_authenticaton, 1, Fs),
+    true = lists:sort(Mechs) == lists:sort(Sasl),
+    true = lists:keymember(bind2_bind, 1, Inline),
+    false = lists:keymember(fast, 1, Inline),
+    Mechs.
+
+sasl2_no_user_logins(Config, Mechs) ->
+    User = ?config(user, Config),
+    Server = ?config(server, Config),
+    Password = ?config(password, Config),
+    ejabberd_auth:try_register(User, Server, Password),
+    Tried = [Mech || Mech <- Mechs,
+		     Mech == <<"PLAIN">> orelse
+			 lists:prefix("SCRAM-", binary_to_list(Mech))],
+    true = Tried /= [],
+    lists:foreach(
+      fun(Mech) ->
+	      ct:pal("SASL2 ~s on a stream that names no user", [Mech]),
+	      failure = sasl2_no_user_login(Config, Mech, <<Password/binary, "-wrong">>),
+	      success = sasl2_no_user_login(Config, Mech, Password)
+      end, Tried).
+
+sasl2_no_user_login(Config0, Mech, Password) ->
+    {Config, _} = sasl2_no_user_features(Config0),
+    User = ?config(user, Config),
+    Server = ?config(server, Config),
+    UA = #sasl2_user_agent{id = <<"0F5E3B8E-6D1C-4D7A-9C55-2B1E7A3C9D44">>,
+			   software = <<"TestRunner">>, device = <<"tester">>},
+    Auth = #sasl2_authenticate{mechanism = Mech,
+			       sub_els = [#bind2_bind{tag = <<"TestRunner">>}],
+			       user_agent = UA},
+    Res = case Mech of
+	      <<"PLAIN">> ->
+		  send(Config, Auth#sasl2_authenticate{
+				 initial_response = <<0, User/binary, 0, Password/binary>>}),
+		  recv(Config);
+	      _ ->
+		  sasl2_scram(Config, Auth, User, Password)
+	  end,
+    case Res of
+	#sasl2_success{jid = #jid{luser = LUser, lserver = Server, lresource = LRes}} = Pkt ->
+	    LUser = jid:nodeprep(User),
+	    true = LRes /= <<>>,
+	    #bind2_bound{} = xmpp:get_subtag(Pkt, #bind2_bound{}),
+	    #stream_features{} = recv(Config),
+	    #iq{type = result} =
+		send_recv(Config, #iq{type = get, sub_els = [#ping{}],
+				      to = server_jid(Config)}),
+	    disconnect(Config),
+	    success;
+	#sasl2_failure{} ->
+	    disconnect(Config),
+	    failure
+    end.
+
+%% RFC 5802 client, with tls-server-end-point for the -PLUS mechanisms
+sasl2_scram(Config, #sasl2_authenticate{mechanism = Mech} = Auth, User, Password) ->
+    {Algo, Plus} = case Mech of
+		       <<"SCRAM-SHA-1">> -> {sha, false};
+		       <<"SCRAM-SHA-1-PLUS">> -> {sha, true};
+		       <<"SCRAM-SHA-256">> -> {sha256, false};
+		       <<"SCRAM-SHA-256-PLUS">> -> {sha256, true};
+		       <<"SCRAM-SHA-512">> -> {sha512, false};
+		       <<"SCRAM-SHA-512-PLUS">> -> {sha512, true}
+		   end,
+    GS2 = case Plus of
+	      true -> <<"p=tls-server-end-point,,">>;
+	      false -> <<"n,,">>
+	  end,
+    Name = binary:replace(binary:replace(User, <<"=">>, <<"=3D">>, [global]),
+			  <<",">>, <<"=2C">>, [global]),
+    CNonce = base64:encode(crypto:strong_rand_bytes(18)),
+    Bare = <<"n=", Name/binary, ",r=", CNonce/binary>>,
+    send(Config, Auth#sasl2_authenticate{initial_response = <<GS2/binary, Bare/binary>>}),
+    case recv(Config) of
+	#sasl2_challenge{text = First} ->
+	    Attrs = [{K, V} || <<K, $=, V/binary>> <- binary:split(First, <<",">>, [global])],
+	    {_, Nonce} = lists:keyfind($r, 1, Attrs),
+	    true = binary:part(Nonce, 0, byte_size(CNonce)) == CNonce,
+	    {_, Salt} = lists:keyfind($s, 1, Attrs),
+	    {_, Iter} = lists:keyfind($i, 1, Attrs),
+	    CBind = case Plus of
+			true ->
+			    {ok, CBData} = suite:recv_call(Config, get_cb),
+			    <<GS2/binary, CBData/binary>>;
+			false ->
+			    GS2
+		    end,
+	    NoProof = <<"c=", (base64:encode(CBind))/binary, ",r=", Nonce/binary>>,
+	    AuthMessage = <<Bare/binary, ",", First/binary, ",", NoProof/binary>>,
+	    Salted = scram:salted_password(Algo, Password, base64:decode(Salt),
+					   binary_to_integer(Iter)),
+	    ClientKey = scram:client_key(Algo, Salted),
+	    Signature = scram:client_signature(Algo, scram:stored_key(Algo, ClientKey),
+					       AuthMessage),
+	    Proof = crypto:exor(ClientKey, Signature),
+	    send(Config, #sasl2_response{
+			    text = <<NoProof/binary, ",p=", (base64:encode(Proof))/binary>>}),
+	    case recv(Config) of
+		#sasl2_success{additional_data = <<"v=", V/binary>>} = Pkt ->
+		    V = base64:encode(scram:server_signature(
+					Algo, scram:server_key(Algo, Salted), AuthMessage)),
+		    Pkt;
+		Other ->
+		    Other
+	    end;
+	Other ->
+	    Other
+    end.
+
 auth_external(Config0) ->
     Config = connect(starttls(Config0)),
     disconnect(auth_SASL(<<"EXTERNAL">>, Config)).
@@ -1009,6 +1268,45 @@ test_bind(Config) ->
 test_open_session(Config) ->
     disconnect(open_session(Config, true)).
 
+%% The 'anonymous_only' access rule allows the 'anonymous' acl,
+%% which is 'anonymous_user: true'
+acl_anonymous_user(Config) ->
+    #jid{lserver = S} = JID = my_jid(Config),
+    allow = acl:match_rule(S, anonymous_only, JID),
+    deny = acl:match_rule(S, anonymous_only, jid:make(<<"admin">>, S)),
+    deny = acl:match_rule(S, anonymous_only, #{usr => jid:tolower(JID),
+					       anonymous_user => false}),
+    disconnect(Config).
+
+%% The 'c2s' access rule denies anonymous users the resource
+%% 'anonymous-denied'
+acl_anonymous_user_bind(Config) ->
+    #iq{type = error} = Err =
+	send_recv(Config, #iq{type = set,
+			      sub_els = [#bind{resource = <<"anonymous-denied">>}]}),
+    #stanza_error{reason = 'not-allowed'} = xmpp:get_error(Err),
+    disconnect(Config).
+
+acl_registered_user_bind(Config) ->
+    Config1 = bind(set_opt(resource, <<"anonymous-denied">>, Config)),
+    #jid{lserver = S} = JID = my_jid(Config1),
+    deny = acl:match_rule(S, anonymous_only, JID),
+    disconnect(Config1).
+
+anonymous_set_password(Config) ->
+    #jid{luser = U, lserver = S, lresource = R} = my_jid(Config),
+    #iq{type = error} = Err =
+	send_recv(Config,
+		  #iq{type = set, to = server_jid(Config),
+		      sub_els = [#register{username = U,
+					   password = p1_rand:get_string()}]}),
+    #stanza_error{reason = 'not-allowed'} = xmpp:get_error(Err),
+    Pid = ejabberd_sm:get_session_pid(U, S, R),
+    disconnect(Config),
+    Ref = erlang:monitor(process, Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    false = ejabberd_auth:user_exists(U, S).
+
 codec_failure(Config) ->
     JID = my_jid(Config),
     #iq{type = error} =
@@ -1030,6 +1328,17 @@ presence(Config) ->
     JID = my_jid(Config),
     #presence{from = JID, to = JID} = send_recv(Config, #presence{}),
     disconnect(Config).
+
+anonymous_user_removed(Config) ->
+    #jid{luser = U, lserver = S, lresource = R} = JID = my_jid(Config),
+    true = ejabberd_auth:user_exists(U, S),
+    #presence{from = JID, to = JID} = send_recv(Config, #presence{}),
+    Pid = ejabberd_sm:get_session_pid(U, S, R),
+    disconnect(Config),
+    Ref = erlang:monitor(process, Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    false = ejabberd_auth:user_exists(U, S),
+    not_found = mod_last:get_last_info(U, S).
 
 presence_broadcast(Config) ->
     Feature = <<"p1:tmp:", (p1_rand:get_string())/binary>>,

@@ -39,7 +39,8 @@
 	 anonymous_user_exist/2,
 	 allow_multiple_connections/1,
 	 register_connection/3,
-	 unregister_connection/3
+	 unregister_connection/3,
+	 is_anonymous_auth_module/1
 	]).
 
 -export([login/2, check_password/4, user_exists/2,
@@ -106,18 +107,35 @@ anonymous_protocol(Host) ->
 allow_multiple_connections(Host) ->
     ejabberd_option:allow_multiple_connections(Host).
 
+%% Whether an auth_module (a c2s state's or a session's) is an anonymous
+%% login: this module for login_anon, 'anonymous' for SASL ANONYMOUS
+-spec is_anonymous_auth_module(atom()) -> boolean().
+is_anonymous_auth_module(?MODULE) -> true;
+is_anonymous_auth_module(anonymous) -> true;
+is_anonymous_auth_module(_) -> false.
+
 anonymous_user_exist(User, Server) ->
     lists:any(
       fun({_LResource, Info}) ->
-	      proplists:get_value(auth_module, Info) == ?MODULE
+	      is_anonymous_session(Info)
       end, ejabberd_sm:get_user_info(User, Server)).
+
+%% A session authenticated with login_anon has this module as its
+%% auth_module, one authenticated with SASL ANONYMOUS has 'anonymous'
+-spec is_anonymous_session(ejabberd_sm:info()) -> boolean().
+is_anonymous_session(Info) ->
+    case proplists:get_value(auth_module, Info) of
+	?MODULE -> true;
+	anonymous -> true;
+	_ -> false
+    end.
 
 %% Register connection
 -spec register_connection(ejabberd_sm:sid(), jid(), ejabberd_sm:info()) -> ok.
 register_connection(_SID,
 		    #jid{luser = LUser, lserver = LServer, lresource = LResource}, Info) ->
-    case proplists:get_value(auth_module, Info) of
-	?MODULE ->
+    case is_anonymous_session(Info) of
+	true ->
 	    % Register user only if we are first resource
 	    case ejabberd_sm:get_user_resources(LUser, LServer) of
 		[LResource] ->
@@ -125,7 +143,7 @@ register_connection(_SID,
 		_ ->
 		    ok
 	    end;
-	_ ->
+	false ->
 	    ok
     end.
 
@@ -133,8 +151,8 @@ register_connection(_SID,
 -spec unregister_connection(ejabberd_sm:sid(), jid(), ejabberd_sm:info()) -> any().
 unregister_connection(_SID,
 		      #jid{luser = LUser, lserver = LServer}, Info) ->
-    case proplists:get_value(auth_module, Info) of
-	?MODULE ->
+    case is_anonymous_session(Info) of
+	true ->
 	    % Remove user data only if there is no more resources around
 	    case ejabberd_sm:get_user_resources(LUser, LServer) of
 		[] ->
@@ -142,7 +160,7 @@ unregister_connection(_SID,
 		_ ->
 		    ok
 	    end;
-	_ ->
+	false ->
 	    ok
     end.
 

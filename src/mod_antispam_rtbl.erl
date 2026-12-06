@@ -29,118 +29,334 @@
 -include("logger.hrl").
 -include("mod_antispam.hrl").
 
--define(SERVICE_MODULE, mod_antispam).
 -define(SERVICE_JID_PREFIX, "rtbl-").
 
--export([parse_blocked_domains/1,
-	 parse_pubsub_event/1,
-	 pubsub_event_handler/1,
-	 request_blocked_domains/3,
-	 subscribe/3,
-	 unsubscribe/3]).
+-export([cancel_timers/1,
+         get_items/2,
+         get_rtbl_exports/1,
+         get_rtbl_service_node/3,
+         get_rtbl_services_option/1,
+         item_id_and_payload/1,
+         parse_iq_result/3,
+         publish_blocked/3,
+         publish_unblocked/3,
+         pubsub_event_handler/1,
+         set_retry_timer/4,
+         set_rtbl_service_node/4,
+         start/2,
+         stop/1,
+         subscribe/3,
+         unsubscribe/2
+        ]).
+
+-type rtbl_block_item() :: binary() | {binary(), spam | abuse, binary()}.
+-export_type([rtbl_block_item/0]).
 
 %% @format-begin
 
-subscribe(RTBLHost, RTBLDomainsNode, From) ->
-    FromJID = service_jid(From),
-    SubIQ =
-        #iq{type = set,
-            to = jid:make(RTBLHost),
-            from = FromJID,
-            sub_els = [#pubsub{subscribe = #ps_subscribe{jid = FromJID, node = RTBLDomainsNode}}]},
-    ?DEBUG("Sending subscription request:~n~p", [xmpp:encode(SubIQ)]),
-    ejabberd_router:route_iq(SubIQ, subscribe_result, self()).
+start(Server, Opts) ->
+    try
+        case get_rtbl_exports(Server, mod_antispam_opt:rtbl_exports(Opts)) of
+            none ->
+                ok;
+            RTBLExports ->
+                maps:foreach(fun(_Type, Nodes) ->
+                                lists:foreach(fun({Host, Node}) ->
+                                                 maybe_create_flat_node(Host, Server, Node)
+                                              end,
+                                              Nodes)
+                             end,
+                             RTBLExports)
+        end
+    catch
+        error:({module_not_loaded, mod_pubsub, Server} = E) ->
+            ?CRITICAL_MSG("'mod_antispam->rtbl_exports' configured with option 'auto' but 'mod_pubsub' not loaded for host ~s",
+                          [Server]),
+            {error, E};
+        E ->
+            E
+    end.
 
--spec unsubscribe(binary() | none, binary(), binary()) -> ok.
-unsubscribe(none, _PSNode, _From) ->
-    ok;
-unsubscribe(RTBLHost, RTBLDomainsNode, From) ->
-    FromJID = jid:make(From),
-    SubIQ =
-        #iq{type = set,
-            to = jid:make(RTBLHost),
-            from = FromJID,
-            sub_els =
-                [#pubsub{unsubscribe = #ps_unsubscribe{jid = FromJID, node = RTBLDomainsNode}}]},
-    ejabberd_router:route_iq(SubIQ, unsubscribe_result, self()).
+maybe_create_flat_node(PHost, Server, Node) ->
+    Owner = jid:make(Server),
+    case mod_pubsub:create_node(PHost, Server, Node, Owner, <<"flat">>) of
+        {result, _} ->
+            ?INFO_MSG("~p on ~s successfully created new pubsub node ~s/~s.",
+                      [?MODULE, Server, PHost, Node]),
+            ok;
+        {error, #stanza_error{type = cancel, reason = conflict}} ->
+            ?INFO_MSG("~p on ~s skipped creating pubsub node ~s/~s, since it already exists.",
+                      [?MODULE, Server, PHost, Node]),
+            ok;
+        {error, #stanza_error{type = auth, reason = forbidden}} ->
+            ?CRITICAL_MSG("~p on ~s failed to create pubsub node ~s/~s, if this is a local service most likely mod_pubsub's 'flat' plugin is not loaded.",
+                          [?MODULE, Server, PHost, Node]),
+            throw({error, forbidden})
+    end.
 
--spec request_blocked_domains(binary() | none, binary(), binary()) -> ok.
-request_blocked_domains(none, _PSNode, _From) ->
-    ok;
-request_blocked_domains(RTBLHost, RTBLDomainsNode, From) ->
-    IQ = #iq{type = get,
-             from = jid:make(From),
+-spec get_rtbl_exports(Server :: binary()) ->
+                          none |
+                          #{muc_bans | spam_source_domains =>
+                                [{PHost :: binary(), Node :: binary()}]}.
+get_rtbl_exports(Server) ->
+    get_rtbl_exports(Server, mod_antispam_opt:rtbl_exports(Server)).
+
+-spec get_rtbl_exports(Server :: binary(), none | auto | [[{PHost, Nodes :: [Node]}]]) ->
+                          none | #{muc_bans | spam_source_domains => [{PHost, Node}]}
+    when Node :: binary(),
+         PHost :: binary().
+get_rtbl_exports(_Server, none) ->
+    none;
+get_rtbl_exports(Server, auto) ->
+    Host = hd(gen_mod:get_module_opt_hosts(Server, mod_pubsub)),
+    #{muc_bans => [{Host, ?DEFAULT_MUC_BANS_NODE}],
+      spam_source_domains => [{Host, ?DEFAULT_SPAM_SOURCE_DOMAINS_NODE}]};
+get_rtbl_exports(_Server, Opts) ->
+    lists:foldl(fun to_rtbl_export/2, #{}, Opts).
+
+to_rtbl_export([{Host, Nodes}], M) ->
+    lists:foldl(fun({Type, NodeName}, M2) -> add_node(M2, node_type(Type), {Host, NodeName})
+                end,
+                M,
+                Nodes);
+to_rtbl_export(Host, M) ->
+    add_node(add_node(M, muc_bans, {Host, ?DEFAULT_MUC_BANS_NODE}),
+             spam_source_domains,
+             {Host, ?DEFAULT_SPAM_SOURCE_DOMAINS_NODE}).
+
+add_node(M, Type, Node) ->
+    case M of
+        #{Type := Nodes} ->
+            M#{Type => [Node | Nodes]};
+        _ ->
+            M#{Type => [Node]}
+    end.
+
+stop(_Host) ->
+    ok.
+
+get_rtbl_services_option(HostOrOpts) ->
+    Services = mod_antispam_opt:rtbl_services(HostOrOpts),
+    lists:foldl(fun to_rtbl_service/2, #{}, Services).
+
+to_rtbl_service([{Host, Nodes}], M) ->
+    M#{Host => lists:foldl(fun to_rtbl_service_nodes/2, #{}, Nodes)};
+to_rtbl_service(<<"xmppbl.org">> = Host, M) ->
+    M#{Host =>
+           #{?DEFAULT_SPAM_SOURCE_DOMAINS_NODE => #rtbl_service_node{},
+             ?XMPPBL_MUC_BANS_NODE => #rtbl_service_node{type = muc_bans}}};
+to_rtbl_service(Host, M) ->
+    M#{Host =>
+           #{?DEFAULT_SPAM_SOURCE_DOMAINS_NODE => #rtbl_service_node{},
+             ?DEFAULT_MUC_BANS_NODE => #rtbl_service_node{type = muc_bans}}}.
+
+to_rtbl_service_nodes({Type, none}, M)
+    when Type == spam_source_domains_node; Type == muc_bans_node ->
+    M;
+to_rtbl_service_nodes({Type, Node}, M)
+    when Type == spam_source_domains_node; Type == muc_bans_node ->
+    M#{Node => #rtbl_service_node{type = node_type(Type)}};
+to_rtbl_service_nodes({UnknownType, Node}, M) ->
+    ?WARNING_MSG("Unknown RTBL node type configured: type=~p node=~s", [UnknownType, Node]),
+    M.
+
+node_type(spam_source_domains_node) ->
+    spam_source_domains;
+node_type(muc_bans_node) ->
+    muc_bans.
+
+get_rtbl_service_node(RTBLServices, RTBLHost, RTBLNode) ->
+    #{RTBLHost := #{RTBLNode := RTBLServiceNode}} = RTBLServices,
+    RTBLServiceNode.
+
+set_retry_timer(RTBLServices, RTBLHost, RTBLNode, TRef) ->
+    #{RTBLHost := #{RTBLNode := RTBLServiceNode} = RTBLNodes} = RTBLServices,
+    RTBLServices#{RTBLHost =>
+                      RTBLNodes#{RTBLNode =>
+                                     RTBLServiceNode#rtbl_service_node{retry_timer = TRef}}}.
+
+set_rtbl_service_node(RTBLServices, RTBLHost, RTBLNode, RTBLServiceNode) ->
+    #{RTBLHost := RTBLNodes} = RTBLServices,
+    RTBLServices#{RTBLHost => RTBLNodes#{RTBLNode => RTBLServiceNode}}.
+
+subscribe(Host, RTBLHost, RTBLNode) ->
+    FromJID = service_jid(Host),
+    IQ = #iq{type = set,
              to = jid:make(RTBLHost),
-             sub_els = [#pubsub{items = #ps_items{node = RTBLDomainsNode}}]},
-    ?DEBUG("Requesting RTBL blocked domains from ~s:~n~p", [RTBLHost, xmpp:encode(IQ)]),
-    ejabberd_router:route_iq(IQ, blocked_domains, self()).
+             from = FromJID,
+             sub_els = [#pubsub{subscribe = #ps_subscribe{jid = FromJID, node = RTBLNode}}]},
+    ejabberd_router:route_iq(IQ, {subscribe_result, RTBLHost, RTBLNode}, self()).
 
--spec parse_blocked_domains(stanza()) -> #{binary() => any()} | undefined.
-parse_blocked_domains(#iq{to = #jid{lserver = LServer}, type = result} = IQ) ->
+-spec unsubscribe(binary(), rtbl_services()) -> ok.
+unsubscribe(Host, Services) ->
+    for_all_services_and_nodes(fun (RTBLHost,
+                                    {RTBLNode, #rtbl_service_node{subscribed = true}}) ->
+                                       FromJID = service_jid(Host),
+                                       SubIQ =
+                                           #iq{type = set,
+                                               to = jid:make(RTBLHost),
+                                               from = FromJID,
+                                               sub_els =
+                                                   [#pubsub{unsubscribe =
+                                                                #ps_unsubscribe{jid = FromJID,
+                                                                                node = RTBLNode}}]},
+                                       {SubIQ, {unsubscribe_result, RTBLHost, RTBLNode}};
+                                   (_, _) ->
+                                       ok
+                               end,
+                               Services).
+
+-spec get_items(binary(), rtbl_services()) -> ok.
+get_items(Host, Services) ->
+    for_all_services_and_nodes(fun(RTBLHost, {RTBLNode, _}) ->
+                                  IQ = #iq{type = get,
+                                           from = jid:make(Host),
+                                           to = jid:make(RTBLHost),
+                                           sub_els = [#pubsub{items = #ps_items{node = RTBLNode}}]},
+                                  {IQ, {get_items, RTBLHost, RTBLNode}}
+                               end,
+                               Services).
+
+cancel_timers(Services) ->
+    for_all_services_and_nodes(fun(_RTBLHost, {_, #rtbl_service_node{retry_timer = TRef}}) ->
+                                  misc:cancel_timer(TRef)
+                               end,
+                               Services).
+
+-spec parse_iq_result(stanza(), binary(), rtbl_service_node_type()) ->
+                         #{binary() => any()} | undefined.
+parse_iq_result(#iq{to = #jid{lserver = LServer}, type = result} = IQ,
+                RTBLNode,
+                RTBLServiceNodeType) ->
     ?DEBUG("parsing iq-result items: ~p", [IQ]),
-    [#rtbl_service{node = RTBLDomainsNode}] = mod_antispam:get_rtbl_services_option(LServer),
     case xmpp:get_subtag(IQ, #pubsub{}) of
-        #pubsub{items = #ps_items{node = RTBLDomainsNode, items = Items}} ->
-            ?DEBUG("Got items:~n~p", [Items]),
-            parse_items(Items);
+        #pubsub{items = #ps_items{node = RTBLNode, items = Items}} ->
+            ParsedItems = parse_items(Items),
+            ejabberd_hooks:run(antispam_rtbl_items,
+                               LServer,
+                               [LServer, {RTBLServiceNodeType, {[], ParsedItems}}]),
+            ParsedItems;
         _ ->
             undefined
     end.
 
--spec parse_pubsub_event(stanza()) -> #{binary() => any()}.
-parse_pubsub_event(#message{to = #jid{lserver = LServer}} = Msg) ->
-    [#rtbl_service{node = RTBLDomainsNode}] = mod_antispam:get_rtbl_services_option(LServer),
-    case xmpp:get_subtag(Msg, #ps_event{}) of
-        #ps_event{items =
-                      #ps_items{node = RTBLDomainsNode,
-                                items = Items,
-                                retract = RetractIds}} ->
-            maps:merge(retract_items(RetractIds), parse_items(Items));
-        Other ->
-            ?WARNING_MSG("Couldn't extract items: ~p", [Other]),
-            #{}
+-spec publish_blocked(binary(),
+                      rtbl_service_node_type(),
+                      rtbl_block_item() | [rtbl_block_item()]) ->
+                         ok.
+publish_blocked(Host, Type, ItemOrItems) ->
+    publish_to_exports(Host, Type, ItemOrItems, fun publish_item/5).
+
+-spec publish_unblocked(binary(),
+                        rtbl_service_node_type(),
+                        rtbl_block_item() | [rtbl_block_item()]) ->
+                           ok.
+publish_unblocked(Host, Type, ItemOrItems) ->
+    publish_to_exports(Host, Type, ItemOrItems, fun delete_item/5).
+
+publish_to_exports(Host, Type, Items, PublishFun) when is_list(Items) ->
+    lists:foreach(fun(Item) -> publish_to_exports(Host, Type, Item, PublishFun) end, Items);
+publish_to_exports(Host, Type, Item, PublishFun) ->
+    case get_rtbl_exports(Host) of
+        #{Type := HostsAndNodes} ->
+            Publisher = jid:make(Host),
+            lists:foreach(fun({PHost, Node}) -> PublishFun(PHost, Host, Node, Publisher, Item) end,
+                          HostsAndNodes);
+        _ ->
+            ok
     end.
 
--spec parse_items([ps_item()]) -> #{binary() => any()}.
-parse_items(Items) ->
-    lists:foldl(fun(#ps_item{id = ID}, Acc) ->
-                   %% TODO extract meta/extra instructions
-                   maps:put(ID, true, Acc)
-                end,
-                #{},
-                Items).
+publish_item(PHost, Host, Node, Publisher, Item) ->
+    {ItemId, Payload} = item_id_and_payload(Item),
+    mod_pubsub:publish_item(PHost, Host, Node, Publisher, ItemId, Payload).
 
--spec retract_items([binary()]) -> #{binary() => false}.
-retract_items(Ids) ->
-    lists:foldl(fun(ID, Acc) -> Acc#{ID => false} end, #{}, Ids).
+delete_item(PHost, _Host, Node, Publisher, Item) ->
+    {ItemId, _} = item_id_and_payload(Item),
+    mod_pubsub:delete_item(PHost, Node, Publisher, ItemId, true).
 
--spec service_jid(binary()) -> jid().
-service_jid(Host) ->
-    jid:make(<<>>, Host, <<?SERVICE_JID_PREFIX, (ejabberd_cluster:node_id())/binary>>).
+-spec item_id_and_payload(Item :: rtbl_block_item()) -> {binary(), [xmlel()]}.
+item_id_and_payload(Item) when is_binary(Item) ->
+    Payload = [xmpp:encode(#report{reason = spam})],
+    {Item, Payload};
+item_id_and_payload({ItemId, Reason, Text}) ->
+    Payload = [xmpp:encode(#report{reason = Reason, text = [#text{data = Text}]})],
+    {ItemId, Payload}.
 
 %%--------------------------------------------------------------------
 %% Hook callbacks.
 %%--------------------------------------------------------------------
 
--spec pubsub_event_handler(stanza()) -> drop | stanza().
+-spec pubsub_event_handler(stanza()) -> stop | ok.
 pubsub_event_handler(#message{from = FromJid,
                               to =
                                   #jid{lserver = LServer,
                                        lresource = <<?SERVICE_JID_PREFIX, _/binary>>}} =
                          Msg) ->
-    ?DEBUG("Got RTBL message:~n~p", [Msg]),
+    ?DEBUG("Got RTBL message (~p):~n~p", [self(), Msg]),
     From = jid:encode(FromJid),
-    [#rtbl_service{host = RTBLHost}] = mod_antispam:get_rtbl_services_option(LServer),
-    case RTBLHost of
-        From ->
-            ParsedItems = parse_pubsub_event(Msg),
-            Proc = gen_mod:get_module_proc_check(LServer, ?SERVICE_MODULE),
-            gen_server:cast(Proc, {update_blocked_domains, ParsedItems}),
-            drop;
-        _Other ->
-            ?INFO_MSG("Got unexpected message from ~s to rtbl resource:~n~p", [From, Msg]),
-            Msg
+    RTBLServices = get_rtbl_services_option(LServer),
+    case parse_pubsub_event(Msg) of
+        {RTBLNode, ParsedItems} ->
+            case RTBLServices of
+                #{From := #{RTBLNode := RTBLServiceNode}} ->
+                    mod_antispam:update_blocked_items(LServer,
+                                                      From,
+                                                      RTBLNode,
+                                                      RTBLServiceNode#rtbl_service_node.type,
+                                                      ParsedItems),
+                    ejabberd_hooks:run(antispam_rtbl_items,
+                                       LServer,
+                                       [LServer,
+                                        {RTBLServiceNode#rtbl_service_node.type, ParsedItems}]),
+                    stop;
+                _NoMatch ->
+                    ?INFO_MSG("Got unexpected message from ~s to rtbl resource:~n~p", [From, Msg]),
+                    ok
+            end;
+        undefined ->
+            ok
     end;
-pubsub_event_handler(Acc) ->
-    ?DEBUG("unexpected something on pubsub_event_handler: ~p", [Acc]),
-    Acc.
+pubsub_event_handler(Other) ->
+    ?DEBUG("unexpected something on pubsub_event_handler: ~p", [Other]),
+    ok.
+
+%%--------------------------------------------------------------------
+%% Helpers.
+%%--------------------------------------------------------------------
+
+parse_pubsub_event(#message{to = #jid{lserver = _LServer}} = Msg) ->
+    case xmpp:get_subtag(Msg, #ps_event{}) of
+        #ps_event{items =
+                      #ps_items{node = Node,
+                                items = Items,
+                                retract = RetractIds}} ->
+            {Node, {RetractIds, parse_items(Items)}};
+        Other ->
+            ?WARNING_MSG("Couldn't extract items: ~p", [Other]),
+            undefined
+    end.
+
+-spec parse_items([ps_item()]) -> #{binary() => any()}.
+parse_items(Items) ->
+    lists:foldl(fun(#ps_item{id = ID, sub_els = SubEls}, Acc) -> Acc#{ID => SubEls} end,
+                #{},
+                Items).
+
+-spec service_jid(binary()) -> jid().
+service_jid(Host) ->
+    jid:make(<<>>, Host, <<?SERVICE_JID_PREFIX, (ejabberd_cluster:node_id())/binary>>).
+%% @format-end
+
+for_all_services_and_nodes(Fun, Services) ->
+    [maybe_send_iq(Fun, RTBLHost, NodeName, Node)
+     || {RTBLHost, Nodes} <- maps:to_list(Services), {NodeName, Node} <- maps:to_list(Nodes)],
+    ok.
+
+maybe_send_iq(Fun, RTBLHost, NodeName, Node) ->
+    case Fun(RTBLHost, {NodeName, Node}) of
+        {IQ, State} ->
+            ?DEBUG("Sending service request: host=~s: node=~s state=~p~n~p", [RTBLHost, NodeName, State, xmpp:encode(IQ)]),
+            ejabberd_router:route_iq(IQ, State, self());
+        _ ->
+            ok
+    end.

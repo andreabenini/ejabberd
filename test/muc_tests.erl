@@ -55,7 +55,8 @@ single_cases() ->
       single_test(service_subscriptions),
       single_test(set_room_affiliation),
       single_test(domain_owner_affiliation),
-      single_test(hats_without_xdata)]}.
+      single_test(hats_without_xdata),
+      single_test(hats_destroy)]}.
 
 service_presence_error(Config) ->
     Service = muc_jid(Config),
@@ -376,6 +377,51 @@ hats_without_xdata(Config) ->
     ok = leave(Config, RoomJID),
     disconnect(Config).
 
+hats_destroy(Config) ->
+    RoomJID = muc_room_jid(Config),
+    MyJID = my_jid(Config),
+    MyNick = ?config(nick, Config),
+    MyRoomJID = jid:replace_resource(RoomJID, MyNick),
+    ok = join_new(Config, RoomJID),
+    HatCommand =
+	fun(Node, Fields) ->
+		#iq{type = result, sub_els = [#adhoc_command{status = completed}]} =
+		    send_recv(Config,
+			      #iq{type = set, to = RoomJID,
+				  sub_els = [#adhoc_command{
+						action = complete, node = Node,
+						xdata = #xdata{
+							   type = form,
+							   fields = [#xdata_field{var = Var, values = [Val]}
+								     || {Var, Val} <- [{<<"FORM_TYPE">>, <<"urn:xmpp:hats:commands">>}
+										       | Fields]]}}]})
+	end,
+    lists:foreach(
+      fun(Hat) ->
+	      HatCommand(<<"urn:xmpp:hats:commands:create">>,
+			 [{<<"hats#title">>, Hat},
+			  {<<"hats#uri">>, <<"https://example.com/", Hat/binary>>}]),
+	      [104] = recv_only_config_change_message(Config)
+      end, [<<"Worn">>, <<"Other">>]),
+    HatCommand(<<"urn:xmpp:hats:commands:assign">>,
+	       [{<<"hats#jid">>, jid:encode(MyJID)},
+		{<<"hat">>, <<"https://example.com/Worn">>}]),
+    #presence{from = MyRoomJID} = PresHat = recv_presence(Config),
+    ?match(#muc_hats{hats = [#muc_hat{uri = <<"https://example.com/Worn">>}]},
+	   xmpp:get_subtag(PresHat, #muc_hats{})),
+    ct:comment("Destroying a hat nobody wears changes no presence"),
+    HatCommand(<<"urn:xmpp:hats:commands:destroy">>,
+	       [{<<"hat">>, <<"https://example.com/Other">>}]),
+    [104] = recv_only_config_change_message(Config),
+    ct:comment("Destroying the only hat an occupant wears takes it off"),
+    HatCommand(<<"urn:xmpp:hats:commands:destroy">>,
+	       [{<<"hat">>, <<"https://example.com/Worn">>}]),
+    [104] = recv_only_config_change_message(Config),
+    #presence{from = MyRoomJID} = Pres = recv_presence(Config),
+    false = xmpp:get_subtag(Pres, #muc_hats{}),
+    ok = leave(Config, RoomJID),
+    disconnect(Config).
+
 %%%===================================================================
 %%% Master-slave tests
 %%%===================================================================
@@ -409,6 +455,8 @@ master_slave_cases() ->
       master_slave_test(config_allow_voice_requests),
       master_slave_test(config_voice_request_interval),
       master_slave_test(config_visitor_nickchange),
+      master_slave_test(config_captcha_subscribe),
+      master_slave_test(config_captcha_pow),
       master_slave_test(join_conflict),
       master_slave_test(duplicate_occupantid),
       master_slave_test(hats)
@@ -1753,6 +1801,139 @@ config_visitor_nickchange_slave(Config) ->
     ok = leave(Config),
     disconnect(Config).
 
+config_captcha_subscribe_master(Config) ->
+    Room = muc_room_jid(Config),
+    MyNickJID = my_muc_jid(Config),
+    ok = join_new(Config),
+    [104] = set_config(Config, [{captcha_protected, true},
+				    {allow_subscription, true}]),
+    put_event(Config, subscribe),
+    unsubscribed = get_event(Config),
+    ct:comment("The room still routes a groupchat message"),
+    Body = xmpp:mk_text(<<"after the subscribe">>),
+    send(Config, #message{type = groupchat, to = Room, body = Body}),
+    #message{type = groupchat, from = MyNickJID, body = Body} =
+	recv_message(Config),
+    ok = leave(Config),
+    disconnect(Config).
+
+config_captcha_subscribe_slave(Config) ->
+    Room = muc_room_jid(Config),
+    MyNick = ?config(nick, Config),
+    subscribe = get_event(Config),
+    ct:comment("Subscribing to the captcha protected room"),
+    SubID = send(Config, #iq{type = set, to = Room,
+			     sub_els = [#muc_subscribe{
+					   nick = MyNick,
+					   events = [?NS_MUCSUB_NODES_MESSAGES]}]}),
+    ct:comment("Solving the CAPTCHA"),
+    #message{from = Room} = Challenge = recv_message(Config),
+    #xcaptcha{xdata = #xdata{fields = Fs}} =
+	xmpp:get_subtag(Challenge, #xcaptcha{xdata = #xdata{}}),
+    [CaptchaID] = [V || #xdata_field{var = <<"challenge">>, values = [V]} <- Fs],
+    [Captcha] = ets:lookup(captcha, CaptchaID),
+    Key = element(4, Captcha),
+    Answer = [#xdata_field{var = <<"FORM_TYPE">>, values = [?NS_CAPTCHA]},
+	      #xdata_field{var = <<"challenge">>, values = [CaptchaID]},
+	      #xdata_field{var = <<"ocr">>, values = [Key]}],
+    #iq{type = result} =
+	send_recv(Config, #iq{type = set, to = Room,
+			      sub_els = [#xcaptcha{xdata = #xdata{type = submit,
+								  fields = Answer}}]}),
+    ct:comment("The subscription is answered"),
+    #iq{type = result, sub_els = [#muc_subscribe{}]} =
+	receive #iq{id = SubID} = SubRes -> SubRes end,
+    ct:comment("The room is still there"),
+    %% Unsubscribe before the master's message: we have no available
+    %% resource, so a MUC/Sub event would go to offline storage
+    %% and pop up in a later test
+    ok = unsubscribe(Config, Room),
+    put_event(Config, unsubscribed),
+    disconnect(Config).
+
+config_captcha_pow_master(Config) ->
+    PeerJID = ?config(slave, Config),
+    PeerNick = ?config(slave_nick, Config),
+    PeerNickJID = jid:replace_resource(muc_room_jid(Config), PeerNick),
+    CaptchaCmd = ejabberd_option:captcha_cmd(),
+    CaptchaPow = ejabberd_option:captcha_pow(),
+    ct:comment("Offering only the proof of work, without captcha_cmd"),
+    ejabberd_config:set_option(captcha_cmd, undefined),
+    ejabberd_config:set_option(captcha_pow, 3),
+    try
+	true = ejabberd_captcha:is_feature_available(),
+	ok = join_new(Config),
+	[104] = set_config(Config, [{captcha_protected, true}]),
+	put_event(Config, join),
+	ct:comment("The peer joins after solving the proof of work"),
+	#muc_user{items = [#muc_item{jid = PeerJID,
+				     role = participant,
+				     affiliation = none}]} =
+	    recv_muc_presence(Config, PeerNickJID, available),
+	#muc_user{items = [#muc_item{jid = PeerJID, role = none}]} =
+	    recv_muc_presence(Config, PeerNickJID, unavailable),
+	ok = leave(Config)
+    after
+	ejabberd_config:set_option(captcha_cmd, CaptchaCmd),
+	ejabberd_config:set_option(captcha_pow, CaptchaPow)
+    end,
+    disconnect(Config).
+
+config_captcha_pow_slave(Config) ->
+    MyNickJID = my_muc_jid(Config),
+    join = get_event(Config),
+    ct:comment("A wrong proof of work is refused"),
+    {Id1, _, _} = recv_captcha_pow_challenge(Config),
+    #iq{type = error} = Err =
+	send_recv(Config, captcha_pow_answer(Config, Id1, <<"wrong">>)),
+    #stanza_error{reason = 'not-allowed'} = xmpp:get_error(Err),
+    #presence{type = error, from = MyNickJID} = Refused = recv_presence(Config),
+    #stanza_error{reason = 'not-authorized'} = xmpp:get_error(Refused),
+    ct:comment("A correct proof of work lets us in"),
+    {Id2, Prefix, Label} = recv_captcha_pow_challenge(Config),
+    #iq{type = result} =
+	send_recv(Config, captcha_pow_answer(Config, Id2,
+					     solve_captcha_pow(Prefix, Label))),
+    {[], _, _} = recv_join(Config, participant, none),
+    ok = leave(Config),
+    disconnect(Config).
+
+%% Joins the room and returns the challenge's id, prefix and label; the
+%% challenge carries the SHA-256 field only, no image and no URL
+recv_captcha_pow_challenge(Config) ->
+    Room = muc_room_jid(Config),
+    MyNickJID = my_muc_jid(Config),
+    send(Config, #presence{to = MyNickJID, sub_els = [#muc{}]}),
+    #message{from = Room} = Challenge = recv_message(Config),
+    false = xmpp:get_subtag(Challenge, #oob_x{}),
+    false = xmpp:get_subtag(Challenge, #bob_data{}),
+    #xcaptcha{xdata = #xdata{fields = Fs}} =
+	xmpp:get_subtag(Challenge, #xcaptcha{xdata = #xdata{}}),
+    [] = [F || #xdata_field{var = <<"ocr">>} = F <- Fs],
+    [Id] = [V || #xdata_field{var = <<"challenge">>, values = [V]} <- Fs],
+    [Prefix] = [V || #xdata_field{var = <<"from">>, values = [V]} <- Fs],
+    Prefix = jid:encode(MyNickJID),
+    [Label] = [L || #xdata_field{var = <<"SHA-256">>, label = L} <- Fs],
+    {Id, Prefix, Label}.
+
+captcha_pow_answer(Config, Id, Solution) ->
+    Answer = [#xdata_field{var = <<"FORM_TYPE">>, values = [?NS_CAPTCHA]},
+	      #xdata_field{var = <<"challenge">>, values = [Id]},
+	      #xdata_field{var = <<"SHA-256">>, values = [Solution]}],
+    #iq{type = set, to = muc_room_jid(Config),
+	sub_els = [#xcaptcha{xdata = #xdata{type = submit, fields = Answer}}]}.
+
+solve_captcha_pow(Prefix, Label) ->
+    solve_captcha_pow(Prefix, Label, 0).
+
+solve_captcha_pow(Prefix, Label, N) ->
+    Solution = <<Prefix/binary, (integer_to_binary(N))/binary>>,
+    Hash = str:to_hexlist(crypto:hash(sha256, Solution)),
+    case binary:longest_common_suffix([Hash, Label]) == byte_size(Label) of
+	true -> Solution;
+	false -> solve_captcha_pow(Prefix, Label, N + 1)
+    end.
+
 register_master(Config) ->
     MUC = muc_jid(Config),
     %% Register nick "master1"
@@ -1867,13 +2048,17 @@ join(Config, Role, #muc{} = SubEl) when is_atom(Role) ->
 
 join(Config, Role, Aff, SubEls) when is_list(SubEls) ->
     ct:comment("Joining existing room as ~s/~s", [Aff, Role]),
+    send(Config, #presence{to = my_muc_jid(Config), sub_els = SubEls}),
+    recv_join(Config, Role, Aff);
+join(Config, Role, Aff, SubEl) ->
+    join(Config, Role, Aff, [SubEl]).
+
+recv_join(Config, Role, Aff) ->
     MyJID = my_jid(Config),
     Room = muc_room_jid(Config),
-    MyNick = ?config(nick, Config),
-    MyNickJID = jid:replace_resource(Room, MyNick),
+    MyNickJID = my_muc_jid(Config),
     PeerNick = ?config(peer_nick, Config),
     PeerNickJID = jid:replace_resource(Room, PeerNick),
-    send(Config, #presence{to = MyNickJID, sub_els = SubEls}),
     case recv_presence(Config) of
 	#presence{type = error, from = MyNickJID} = Err ->
 	    xmpp:get_subtag(Err, #stanza_error{});
@@ -1904,9 +2089,7 @@ join(Config, Role, Aff, SubEls) when is_list(SubEls) ->
 		    {History, Subj} = recv_history_and_subject(Config),
 		    {empty, History, Subj, Codes}
 	    end
-    end;
-join(Config, Role, Aff, SubEl) ->
-    join(Config, Role, Aff, [SubEl]).
+    end.
 
 leave(Config) ->
     leave(Config, muc_room_jid(Config)).
