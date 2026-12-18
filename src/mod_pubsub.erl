@@ -639,7 +639,7 @@ c2s_presence_in(#{lserver := LServer} = C2SState,
 		    ok;
 		Old ->
 		    IsProbeReply = Old == error andalso
-			xmpp:has_subtag(Pres, #delay{}),
+			xmpp:has_subtag(Pres, #delay{stamp = {0,0,0}}),
 		    case IsProbeReply andalso
 			config(LServer, ignore_pep_from_offline, true) of
 			true ->
@@ -4504,8 +4504,9 @@ deserialize_service(Host, [#serialize_pubsub_v1{jid = Jid, node = Node, plugin =
 	       end,
     F = fun() ->
 	maybe
+		NodeOptions2 = merge_config([NodeOptions, node_options(Host, Plugin)]),
 	    {ok, Nidx} ?= case tree_call(Host, create_node,
-					 [TreeHost, Node, Plugin, Owner, NodeOptions, Parents])
+					 [TreeHost, Node, Plugin, Owner, NodeOptions2, Parents])
 			  of
 			      {ok, Nidx2} ->
 				  {ok, Nidx2};
