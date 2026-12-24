@@ -229,6 +229,7 @@ doc() ->
                  "Unix shell.")}},
        {anonymous_user,
         #{value => "true | false",
+          note => "added in 26.12",
           desc =>
               ?T("When 'true', the rule matches users logged in with "
                  "anonymous authentication (SASL ANONYMOUS or 'login_anon'); "
@@ -332,6 +333,14 @@ doc() ->
                "taken multiple times in anonymous login mode if different "
                "resource are used to connect. This option is only useful "
                "in very special occasions. The default value is 'false'.")}},
+     {anonymous_access,
+      #{value => ?T("Access"),
+        note => "added in 26.12",
+        desc =>
+            ?T("This _`basic.md#access-rules|Access Rule`_ defines what "
+               "accounts can authenticate using the 'anonymous' auth method. "
+               "The default value is '[deny: admin, allow: local]', "
+               "to prevent anybody accessing with administrative privileges.")}},
      {anonymous_protocol,
       #{value => "login_anon | sasl_anon | both",
         desc =>
@@ -516,7 +525,7 @@ doc() ->
                "set, CAPTCHA functionality is completely disabled."),
         example =>
             [{?T("When using the ejabberd installers or container image, the example captcha scripts can be used like this:"),
-              ["captcha_cmd: /opt/ejabberd-@VERSION@/lib/ejabberd-@SEMVER@/priv/bin/captcha.sh"]}]}},
+              ["captcha_cmd: \"/opt/ejabberd-@VERSION@/lib/ejabberd-@SEMVER@/priv/bin/captcha.sh\""]}]}},
      {captcha_limit,
       #{value => "pos_integer() | infinity",
         desc =>

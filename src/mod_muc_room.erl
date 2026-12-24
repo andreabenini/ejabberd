@@ -61,6 +61,7 @@
 	 subscribe/4,
 	 unsubscribe/2,
 	 is_subscribed/2,
+	 is_subscriber/2,
 	 get_subscribers/1,
 	 service_message/2,
 	 get_disco_item/4,
@@ -82,6 +83,8 @@
 	 handle_info/3,
 	 terminate/3,
 	 code_change/4]).
+
+-deprecated([{is_occupant_or_admin, 2}]).
 
 -include("logger.hrl").
 -include_lib("xmpp/include/xmpp.hrl").
@@ -1632,7 +1635,7 @@ is_subscriber(JID, StateData) ->
     LJID = jid:tolower(jid:remove_resource(JID)),
     muc_subscribers_is_key(LJID, StateData#state.muc_subscribers).
 
-%% Check if the user is occupant of the room, or at least is an admin or owner.
+%% Check if the user is occupant of the room, or at least is member/admin/owner.
 -spec is_occupant_or_admin(jid(), state()) -> boolean().
 is_occupant_or_admin(JID, StateData) ->
     FAffiliation = get_affiliation(JID, StateData),
@@ -6046,9 +6049,23 @@ handle_roommessage_from_nonparticipant(Packet, StateData, From) ->
 	#muc_user{decline = #muc_decline{to = #jid{} = To} = Decline} = XUser ->
 	    NewDecline = Decline#muc_decline{to = undefined, from = From},
 	    NewXUser = XUser#muc_user{decline = NewDecline},
-	    NewPacket = xmpp:set_subtag(Packet, NewXUser),
-	    ejabberd_router:route(
-	      xmpp:set_from_to(NewPacket, StateData#state.jid, To)),
+	    #message{from = From, type = Type, lang = Lang} = Packet,
+	    PacketClean = #message{from = From, type = Type, lang = Lang},
+	    NewPacket = xmpp:set_subtag(PacketClean, NewXUser),
+	    IsMembersOnly = (StateData#state.config)#config.members_only,
+	    Aff = get_affiliation(From, StateData),
+	    case not IsMembersOnly or ((none /= Aff) and (outcast /= Aff)) of
+                true ->
+                    ejabberd_router:route(
+                      xmpp:set_from_to(NewPacket, StateData#state.jid, To));
+                false ->
+                    Str = fxml:element_to_binary(xmpp:encode(Packet, ?NS_CLIENT)),
+                    ?WARNING_MSG("Account ~ts sent a MUC room mediated invitation declination, "
+                                 "but apparently it was not invited in the first place. "
+                                 "The suspicious stanza is:~n  ~ts",
+                                 [jid:encode(From), Str]),
+                    ok
+	    end,
             StateData;
 	_ ->
             {StateData1, Res} =

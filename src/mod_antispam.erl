@@ -152,6 +152,8 @@ mod_opt_type(cache_lifetime) ->
     econf:pos_int(infinity);
 mod_opt_type(cache_size) ->
     econf:pos_int(infinity);
+mod_opt_type(follow_redirect_in_message_urls) ->
+    econf:bool();
 mod_opt_type(forward_reports) ->
     econf:bool();
 mod_opt_type(forward_reports_to_third_party) ->
@@ -196,6 +198,7 @@ mod_options(_Host) ->
      {allow_domains_file, none},
      {cache_lifetime, ?DEFAULT_CACHE_LIFETIME},
      {cache_size, ?DEFAULT_CACHE_SIZE},
+     {follow_redirect_in_message_urls, false},
      {forward_reports, true},
      {forward_reports_to_third_party, []},
      {rtbl_exports, none},
@@ -215,7 +218,7 @@ mod_doc() ->
              "Traffic classified as spam is rejected with an error "
              "(and an '[info]' message is logged) unless the sender "
              "is subscribed to the recipient's presence."),
-      note => "added in 25.07",
+      note => "added in 25.07, improved in 26.12",
       opts =>
           [{access_spam,
             #{value => ?T("Access"),
@@ -227,6 +230,7 @@ mod_doc() ->
                      "are subject to spam filtering verification.")}},
            {allow_domains_file,
             #{value => ?T("none | Path"),
+              note => "added in 26.12",
               desc =>
                   ?T("Path to a file containing a list of "
                      "domains to remove from list of blocked domains, one per line. "
@@ -239,8 +243,9 @@ mod_doc() ->
                      "The default value is 'none'.")}},
            {cache_lifetime,
             #{value => "pos_integer() | infinity",
+              note => "added in 26.12",
               desc =>
-                  ?T("Lifetime of cache entries for jids cache in seconds, i.e. how long entries are kept in cache before they expire."
+                  ?T("Lifetime of cache entries for jids cache in seconds, i.e. how long entries are kept in cache before they expire. "
                      "Default is '5*86400' (5 days).")}},
            {cache_size,
             #{value => "pos_integer() | infinity",
@@ -249,33 +254,41 @@ mod_doc() ->
                      "If that limit is exceeded, the least recently used "
                      "entries are removed from the cache. "
                      "The default value is '10000'.")}},
+           {follow_redirect_in_message_urls,
+            #{value => "boolean()",
+              desc =>
+                  ?T("If we receive a message we scan for URLs and check if they are in our 'spam_url' blocklist. With this option enabled we will follow potential redirects of otherwise non-blocked URLs to check if one of them might be in our blocklist. This way spammers can not disguise target URLs behind link shorteners so easily. Be aware this creates on outbound connection from ejabberd to any website found in any messages. Default is therefor 'false'.")}},
            {forward_reports,
             #{value => "boolean()",
+              note => "added in 26.12",
               desc =>
                   ?T("Whether to forward spam and abuse reports to the originating server, if "
                      "allowed by reporter. Default is 'true'")}},
            {forward_reports_to_third_party,
             #{value => ?T("[Service]"),
+              note => "added in 26.12",
               desc =>
                   ?T("List of third-party services to forward spam and abuse reports to, if allowed"
                      " by reporter. Default is '[]'.")}},
            {rtbl_exports,
             #{value => "none | auto | [Export]",
+              note => "added in 26.12",
               example =>
                   ["rtbl_exports:",
                    "  - \"rtbl.@HOST@\":",
                    "      spam_source_domains_node: some_custom_pubsub_node",
                    "      muc_bans_node: some_other_pubsub_node"],
               desc =>
-                  ?T("If not 'none' blocked items that have been added manually either by file or command will be exported to a a pubsub host at the given nodes. If set to 'auto' both, domains and MUC bans, will be exported to the default pubsub services at this server's hosts at the default node names 'spam_source_domains' and 'muc_bans' respectively. If no nodes are given, again the defaults are being used. The default value for this whole functionality is 'none', which disables it."
+                  ?T("If not 'none' blocked items that have been added manually either by file or command will be exported to a a pubsub host at the given nodes. If set to 'auto' both, domains and MUC bans, will be exported to the default pubsub services at this server's hosts at the default node names 'spam_source_domains' and 'muc_bans' respectively. If no nodes are given, again the defaults are being used. The default value for this whole functionality is 'none', which disables it. "
                      ""
-                     "Unless you're exporting to remote nodes you also have to enable 'mod_pubsub' and its 'flat' plugin."
+                     "Unless you're exporting to remote nodes you also have to enable 'mod_pubsub' and its 'flat' plugin. "
                      ""
-                     "Note that it's perfectly fine to subscribe to your own nodes, i.e. configure your own service and nodes at 'rtbl_services'. This way entries added manually will be persisted and don't get lost between server restarts ('rtbl_multi_host_policiy' needs to be set to 'one')."
+                     "Note that it's perfectly fine to subscribe to your own nodes, i.e. configure your own service and nodes at 'rtbl_services'. This way entries added manually will be persisted and don't get lost between server restarts ('rtbl_multi_host_policiy' needs to be set to 'one'). "
                      ""
                      "Note that when using custom node names and you want to use keyword expansion for your pubsub hostnames, like in the example given, they have to be put in parenthesis (i.e. be a yaml string).")}},
            {rtbl_multi_host_policy,
             #{value => "all | one",
+              note => "added in 26.12",
               desc =>
                   ?T("If there's more than one RTBL service with the same node type configured, "
                      "setting this to 'all' will require that an entry is being blocked if all "
@@ -285,15 +298,15 @@ mod_doc() ->
               example =>
                   ["rtbl_services:",
                    "  - pubsub.server1.local:",
-                   "      spam_source_domains_node: some_custom_pubsub_node"
+                   "      spam_source_domains_node: some_custom_pubsub_node",
                    "      muc_bans_node: some_other_pubsub_node"],
               desc =>
                   ?T("Query a RTBL service to get domains and MUC jids to block, as provided by "
                      "https://xmppbl.org/[xmppbl.org]. "
                      "If only the host is provided, the default node names, 'spam_source_domains' "
-                     "and 'muc_bans', are used. Except for 'xmppbl.org' where the default node for MUC bans is called 'muc_bans_sha256'."
+                     "and 'muc_bans', are used. Except for 'xmppbl.org' where the default node for MUC bans is called 'muc_bans_sha256'. "
                      "For using custom node name, e.g. different than 'spam_source_domains', "
-                     "you can setup the custom node name with the options 'spam_source_domains_node' or 'muc_bans_node'. In that case you have to set a value for both nodes though, unless you want to disable one of the features. Setting a node's value to 'none' disables this feauture too."
+                     "you can setup the custom node name with the options 'spam_source_domains_node' or 'muc_bans_node'. In that case you have to set a value for both nodes though, unless you want to disable one of the features. Setting a node's value to 'none' disables this feauture too. "
                      "The default value is an empty list of services.")}},
            {spam_domains_file,
             #{value => ?T("none | Path"),
@@ -348,10 +361,10 @@ mod_doc() ->
       example =>
           ["modules:",
            "  mod_antispam:",
-           "    rtbl_exports: auto"
+           "    rtbl_exports: auto",
            "    rtbl_services:",
            "      - xmppbl.org",
-           "      - pubsub.@HOST@"
+           "      - \"pubsub.@HOST@\"",
            "    spam_jids_file: \"@CONFIG_PATH@/spam_jids.txt\"",
            "    spam_dump_file: \"@LOG_PATH@/spam/host-@HOST@.log\""]}.
 
